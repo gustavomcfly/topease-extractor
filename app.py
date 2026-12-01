@@ -70,7 +70,7 @@ with st.sidebar:
     )
     max_pages = st.number_input("Pages to Scrape", min_value=1, max_value=1000, value=3)
     min_delay = st.slider("Min Delay (sec)", 1.0, 10.0, 2.5)
-    max_delay = st.slider("Max Delay (sec)", 2.0, 15.0, 5.0)
+    max_delay = st.slider("Max Delay (sec)", 2.0, 30.0, 5.0)
 
     st.subheader("Scrolling")
     scroll_step_pct = st.slider(
@@ -108,12 +108,13 @@ if st.button("Start Extraction", type="primary"):
             progress_callback=update_progress,
         )
 
-        # Supports both (headers, rows) and (headers, rows, detected_name) from extractor.py
-        if len(result) == 3:
-            headers, rows, detected_name = result
-        else:
-            headers, rows = result
-            detected_name = "topease_export"
+        headers = result["headers"]
+        rows = result["rows"]
+        error_msg = result["error"]
+        detected_name = "topease_export"
+
+        if error_msg:
+            st.warning(f"Extraction interrupted — {error_msg}")
 
         if rows:
             # 1. Remove overlay rows and normalize whitespace
@@ -147,8 +148,10 @@ if st.button("Start Extraction", type="primary"):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce")
 
-            status_text.success(f"Done! Extracted {len(df)} unique rows.")
-            st.dataframe(df, use_container_width=True)
+            if error_msg:
+                status_text.warning(f"Partial extraction saved: {len(df)} unique rows ready to download.")
+            else:
+                status_text.success(f"Done! Extracted {len(df)} unique rows.")
 
             # 6. Build sanitized .xlsx filename
             raw_name = custom_name.strip() if custom_name.strip() else detected_name
