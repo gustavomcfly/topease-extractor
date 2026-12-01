@@ -10,6 +10,8 @@ async def _scrape_pages(
     max_pages: int,
     min_delay: float,
     max_delay: float,
+    scroll_step_ratio: float = 0.7,
+    scroll_wait: float = 0.25,
     progress_callback=None,
 ):
     all_rows = []
@@ -42,15 +44,51 @@ async def _scrape_pages(
                 raw_headers = await target_page.locator("table thead th").all_inner_texts()
                 headers = [h.strip() for h in raw_headers if h.strip()]
 
-            # Extract all visible rows on the current page
-            rows_locator = target_page.locator("table tbody tr")
-            row_count = await rows_locator.count()
+            # Find the scrollable container around the table and reset it to the top
+            scroll_container = await target_page.evaluate_handle("""() => {
+                const row = document.querySelector('table tbody tr');
+                let el = row ? row.parentElement : null;
+                while (el && el !== document.body) {
+                    const style = window.getComputedStyle(el);
+                    if (el.scrollHeight > el.clientHeight && /(auto|scroll)/.test(style.overflowY)) {
+                        return el;
+                    }
+                    el = el.parentElement;
+                }
+                return document.scrollingElement || document.documentElement;
+            }""")
 
-            for i in range(row_count):
-                cells = await rows_locator.nth(i).locator("td").all_inner_texts()
-                cleaned = [c.replace("\n", " ").strip() for c in cells]
-                if any(cleaned):
-                    all_rows.append(cleaned)
+            await scroll_container.evaluate("el => el.scrollTop = 0")
+            await asyncio.sleep(scroll_wait)
+
+            # Scroll through the virtual table and collect all rows on this page
+            page_seen = set()
+            while True:
+                rows_locator = target_page.locator("table tbody tr")
+                row_count = await rows_locator.count()
+
+                for i in range(row_count):
+                    cells = await rows_locator.nth(i).locator("td").all_inner_texts()
+                    cleaned = [c.replace("\n", " ").strip() for c in cells]
+                    row_key = tuple(cleaned)
+                    if any(cleaned) and row_key not in page_seen:
+                        page_seen.add(row_key)
+                        all_rows.append(cleaned)
+
+                # Scroll down by the configured percentage of the visible table height
+                at_bottom = await scroll_container.evaluate(
+                    """(el, ratio) => {
+                        const prev = el.scrollTop;
+                        el.scrollTop += Math.max(el.clientHeight * ratio, 150);
+                        return el.scrollTop === prev || (el.scrollTop + el.clientHeight >= el.scrollHeight - 2);
+                    }""",
+                    scroll_step_ratio,
+                )
+
+                if at_bottom:
+                    break
+
+                await asyncio.sleep(scroll_wait)
 
             if progress_callback:
                 progress_callback(current_page, max_pages, len(all_rows))
@@ -81,6 +119,8 @@ def run_extraction(
     max_pages: int = 3,
     min_delay: float = 2.5,
     max_delay: float = 5.0,
+    scroll_step_ratio: float = 0.7,
+    scroll_wait: float = 0.25,
     progress_callback=None,
 ):
     """Sync wrapper that safely runs Playwright inside Streamlit on Windows."""
@@ -91,7 +131,16 @@ def run_extraction(
     asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(
-            _scrape_pages(cdp_url, url_keyword, max_pages, min_delay, max_delay, progress_callback)
+            _scrape_pages(
+                cdp_url,
+                url_keyword,
+                max_pages,
+                min_delay,
+                max_delay,
+                scroll_step_ratio,
+                scroll_wait,
+                progress_callback,
+            )
         )
     finally:
         loop.close()

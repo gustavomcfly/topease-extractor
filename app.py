@@ -68,9 +68,25 @@ with st.sidebar:
         "File Name (optional)",
         placeholder="Leave blank to use Topease product filter",
     )
-    max_pages = st.number_input("Pages to Scrape", min_value=1, max_value=100, value=3)
+    max_pages = st.number_input("Pages to Scrape", min_value=1, max_value=1000, value=3)
     min_delay = st.slider("Min Delay (sec)", 1.0, 10.0, 2.5)
     max_delay = st.slider("Max Delay (sec)", 2.0, 15.0, 5.0)
+
+    st.subheader("Scrolling")
+    scroll_step_pct = st.slider(
+        "Scroll Step (% of table height)",
+        min_value=20,
+        max_value=100,
+        value=70,
+        step=5,
+    )
+    scroll_wait = st.slider(
+        "Scroll Wait (sec)",
+        min_value=0.10,
+        max_value=2.00,
+        value=0.25,
+        step=0.05,
+    )
 
 if st.button("Start Extraction", type="primary"):
     progress_bar = st.progress(0)
@@ -87,6 +103,8 @@ if st.button("Start Extraction", type="primary"):
             max_pages=int(max_pages),
             min_delay=min_delay,
             max_delay=max_delay,
+            scroll_step_ratio=scroll_step_pct / 100.0,
+            scroll_wait=scroll_wait,
             progress_callback=update_progress,
         )
 
