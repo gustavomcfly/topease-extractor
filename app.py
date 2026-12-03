@@ -1,4 +1,5 @@
 import io
+import os
 import re
 from datetime import date
 
@@ -66,7 +67,12 @@ with st.sidebar:
     url_keyword = st.text_input("Tab URL Keyword", value="topease")
     custom_name = st.text_input(
         "File Name (optional)",
-        placeholder="Leave blank to use Topease product filter",
+        placeholder="Leave blank to use default name",
+    )
+    remove_dupes = st.checkbox(
+        "Remove identical rows",
+        value=False,
+        help="Leave unchecked to keep legitimate identical shipments on the same date.",
     )
     max_pages = st.number_input("Pages to Scrape", min_value=1, max_value=1000, value=3)
     min_delay = st.slider("Min Delay (sec)", 1.0, 10.0, 2.5)
@@ -97,6 +103,12 @@ if st.button("Start Extraction", type="primary"):
         status_text.info(f"Scraped page {page}/{total} — {row_count} rows collected...")
 
     try:
+        # Build sanitized base filename and live backup path before scraping starts
+        raw_name = custom_name.strip() if custom_name.strip() else "topease_export"
+        safe_name = re.sub(r'[\\/*?:"<>|,]+', "_", raw_name).strip(" _.")
+        safe_name = re.sub(r"\s+", "_", safe_name)[:60] or "topease_export"
+        backup_path = os.path.join("output", f"{safe_name}_{date.today()}_backup.csv")
+
         result = run_extraction(
             cdp_url=cdp_url,
             url_keyword=url_keyword,
@@ -105,13 +117,13 @@ if st.button("Start Extraction", type="primary"):
             max_delay=max_delay,
             scroll_step_ratio=scroll_step_pct / 100.0,
             scroll_wait=scroll_wait,
+            checkpoint_path=backup_path,
             progress_callback=update_progress,
         )
 
         headers = result["headers"]
         rows = result["rows"]
         error_msg = result["error"]
-        detected_name = "topease_export"
 
         if error_msg:
             st.warning(f"Extraction interrupted — {error_msg}")
@@ -139,28 +151,35 @@ if st.button("Start Extraction", type="primary"):
                 for i in range(df.shape[1])
             ]
 
-            # 4. Strip trailing "Translate" button text and deduplicate
+            # 4. Strip trailing "Translate" button text and optionally deduplicate
             df = df.apply(lambda col: col.str.replace(r"\s*Translate$", "", regex=True).str.strip())
-            df = df.drop_duplicates().reset_index(drop=True)
+            if remove_dupes:
+                df = df.drop_duplicates()
+            df = df.reset_index(drop=True)
 
             # 5. Convert numeric columns so Excel treats them as real numbers
             for col in ["quantity", "amount(usd)", "uusd"]:
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce")
 
-            if error_msg:
-                status_text.warning(f"Partial extraction saved: {len(df)} unique rows ready to download.")
-            else:
-                status_text.success(f"Done! Extracted {len(df)} unique rows.")
+            # 6. Build final .xlsx filename, save to output/, and offer download
+            final_filename = f"{safe_name}_{date.today()}.xlsx"
+            final_path = os.path.join("output", final_filename)
 
-            # 6. Build sanitized .xlsx filename
-            raw_name = custom_name.strip() if custom_name.strip() else detected_name
-            safe_name = re.sub(r'[\\/*?:"<>|,]+', "_", raw_name).strip(" _.")
-            safe_name = re.sub(r"\s+", "_", safe_name)[:60]
-            final_filename = f"{safe_name or 'topease_export'}_{date.today()}.xlsx"
-
-            # 7. Generate native Excel file and offer download
             excel_bytes = to_excel_bytes(df)
+            os.makedirs("output", exist_ok=True)
+            with open(final_path, "wb") as f:
+                f.write(excel_bytes)
+
+            if error_msg:
+                status_text.warning(
+                    f"Partial extraction saved ({len(df)} rows) to `{final_path}`."
+                )
+            else:
+                status_text.success(
+                    f"Done! Extracted {len(df)} rows and saved to `{final_path}`."
+                )
+
             st.download_button(
                 label=f"Download {final_filename}",
                 data=excel_bytes,

@@ -1,7 +1,74 @@
 import asyncio
+import csv
+import os
 import random
 import sys
 from playwright.async_api import async_playwright
+
+
+_GET_TABLE_ROWS_JS = """() => {
+    const dateRegex = /^\\d{4}-\\d{2}-\\d{2}$/;
+    const tables = Array.from(document.querySelectorAll('table'));
+    let targetTable = null;
+
+    for (const tbl of tables) {
+        const cells = Array.from(tbl.querySelectorAll('tbody tr td'));
+        if (cells.some(td => dateRegex.test(td.innerText.trim()))) {
+            targetTable = tbl;
+            break;
+        }
+    }
+    if (!targetTable) return [];
+
+    return Array.from(targetTable.querySelectorAll('tbody tr')).map(tr => {
+        const key = tr.getAttribute('data-row-key')
+            || tr.getAttribute('row-id')
+            || tr.getAttribute('aria-rowindex')
+            || tr.id
+            || '';
+        const cells = Array.from(tr.querySelectorAll('td')).map(
+            td => td.innerText.replace(/\\n/g, ' ').trim()
+        );
+        return { key, cells };
+    });
+}"""
+
+_GET_SCROLL_CONTAINER_JS = """() => {
+    const dateRegex = /^\\d{4}-\\d{2}-\\d{2}$/;
+    const tables = Array.from(document.querySelectorAll('table'));
+    let targetTable = null;
+
+    for (const tbl of tables) {
+        const cells = Array.from(tbl.querySelectorAll('tbody tr td'));
+        if (cells.some(td => dateRegex.test(td.innerText.trim()))) {
+            targetTable = tbl;
+            break;
+        }
+    }
+
+    let el = targetTable ? targetTable.parentElement : null;
+    while (el && el !== document.body) {
+        const style = window.getComputedStyle(el);
+        if (el.scrollHeight > el.clientHeight && /(auto|scroll)/.test(style.overflowY)) {
+            return el;
+        }
+        el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
+}"""
+
+
+async def _wait_for_page_change(target_page, previous_first_sig, timeout_sec: float = 30.0):
+    """Wait until the table's top row changes after clicking Next."""
+    deadline = asyncio.get_event_loop().time() + timeout_sec
+    while asyncio.get_event_loop().time() < deadline:
+        rows = await target_page.evaluate(_GET_TABLE_ROWS_JS)
+        if rows:
+            first_sig = (rows[0]["key"], tuple(rows[0]["cells"]))
+            if first_sig != previous_first_sig:
+                return True
+        await asyncio.sleep(0.4)
+    return False
 
 
 async def _scrape_pages(
@@ -12,6 +79,7 @@ async def _scrape_pages(
     max_delay: float,
     scroll_step_ratio: float = 0.7,
     scroll_wait: float = 0.25,
+    checkpoint_path: str | None = None,
     progress_callback=None,
 ):
     all_rows = []
@@ -19,11 +87,9 @@ async def _scrape_pages(
     error_msg = None
 
     async with async_playwright() as p:
-        # Attach to your already-open Chrome instance
         browser = await p.chromium.connect_over_cdp(cdp_url)
         context = browser.contexts[0]
 
-        # Find the open Topease tab
         target_page = None
         for page in context.pages:
             if url_keyword.lower() in page.url.lower():
@@ -38,68 +104,73 @@ async def _scrape_pages(
 
         try:
             for current_page in range(1, max_pages + 1):
-                # Wait up to 30 seconds for table rows to be present
                 await target_page.wait_for_selector("table tbody tr", timeout=30000)
 
-                # Extract headers once on the first page
                 if not headers:
                     raw_headers = await target_page.locator("table thead th").all_inner_texts()
                     headers = [h.strip() for h in raw_headers if h.strip()]
 
-                # Find the scrollable container around the table and reset it to the top
-                scroll_container = await target_page.evaluate_handle("""() => {
-                    const row = document.querySelector('table tbody tr');
-                    let el = row ? row.parentElement : null;
-                    while (el && el !== document.body) {
-                        const style = window.getComputedStyle(el);
-                        if (el.scrollHeight > el.clientHeight && /(auto|scroll)/.test(style.overflowY)) {
-                            return el;
-                        }
-                        el = el.parentElement;
-                    }
-                    return document.scrollingElement || document.documentElement;
-                }""")
+                scroll_container = await target_page.evaluate_handle(_GET_SCROLL_CONTAINER_JS)
 
+                # Reset scroll to the top of the table
                 await scroll_container.evaluate("el => el.scrollTop = 0")
                 await asyncio.sleep(scroll_wait)
 
-                # Scroll through the virtual table and collect all rows on this page
+                # Capture the top row signature so we can verify the Next click loads new data
+                top_rows = await target_page.evaluate(_GET_TABLE_ROWS_JS)
+                first_row_sig = (
+                    (top_rows[0]["key"], tuple(top_rows[0]["cells"])) if top_rows else None
+                )
+
                 page_seen = set()
                 while True:
-                    rows_locator = target_page.locator("table tbody tr")
-                    row_count = await rows_locator.count()
+                    visible_rows = await target_page.evaluate(_GET_TABLE_ROWS_JS)
 
-                    for i in range(row_count):
-                        cells = await rows_locator.nth(i).locator("td").all_inner_texts()
-                        cleaned = [c.replace("\n", " ").strip() for c in cells]
-                        row_key = tuple(cleaned)
-                        if any(cleaned) and row_key not in page_seen:
-                            page_seen.add(row_key)
+                    for item in visible_rows:
+                        cleaned = item["cells"]
+                        if not any(cleaned):
+                            continue
+                        # Use DOM row key if available; otherwise fall back to row text
+                        row_id = item["key"] if item["key"] else tuple(cleaned)
+                        if row_id not in page_seen:
+                            page_seen.add(row_id)
                             all_rows.append(cleaned)
 
-                    # Scroll down by the configured percentage of the visible table height
-                    at_bottom = await scroll_container.evaluate(
+                    # Scroll down; only stop when scrollTop could NOT advance
+                    # (meaning we already read the very bottom on this iteration)
+                    could_not_scroll = await scroll_container.evaluate(
                         """(el, ratio) => {
                             const prev = el.scrollTop;
                             el.scrollTop += Math.max(el.clientHeight * ratio, 150);
-                            return el.scrollTop === prev || (el.scrollTop + el.clientHeight >= el.scrollHeight - 2);
+                            return Math.abs(el.scrollTop - prev) < 1;
                         }""",
                         scroll_step_ratio,
                     )
 
-                    if at_bottom:
+                    if could_not_scroll:
                         break
 
                     await asyncio.sleep(scroll_wait)
 
+                # Auto-save progress to disk after every page
+                if checkpoint_path and all_rows:
+                    folder = os.path.dirname(checkpoint_path)
+                    if folder:
+                        os.makedirs(folder, exist_ok=True)
+                    tmp_path = f"{checkpoint_path}.tmp"
+                    with open(tmp_path, "w", newline="", encoding="utf-8-sig") as f:
+                        writer = csv.writer(f, delimiter=";")
+                        if headers:
+                            writer.writerow(headers)
+                        writer.writerows(all_rows)
+                    os.replace(tmp_path, checkpoint_path)
+
                 if progress_callback:
                     progress_callback(current_page, max_pages, len(all_rows))
 
-                # Stop if we reached the requested page limit
                 if current_page >= max_pages:
                     break
 
-                # Click the "Next" (>) pagination button (Ant Design / Element UI standard selectors)
                 next_btn = target_page.locator(
                     "button.btn-next:not([disabled]), li.ant-pagination-next:not(.ant-pagination-disabled) button"
                 ).first
@@ -109,11 +180,17 @@ async def _scrape_pages(
 
                 await next_btn.click()
 
-                # Human-like random pause before reading the next page
+                # Wait for the new page's rows to actually replace the old ones
+                if first_row_sig is not None:
+                    changed = await _wait_for_page_change(target_page, first_row_sig, timeout_sec=30.0)
+                    if not changed:
+                        error_msg = f"Page {current_page + 1} did not finish loading within 30s."
+                        break
+
+                # Human-like random pause before scrolling the next page
                 await asyncio.sleep(random.uniform(min_delay, max_delay))
 
         except Exception as e:
-            # Capture the error instead of crashing so partial data is still returned
             error_msg = f"Stopped on page {current_page}: {e}"
 
     return {"headers": headers, "rows": all_rows, "error": error_msg}
@@ -127,6 +204,7 @@ def run_extraction(
     max_delay: float = 5.0,
     scroll_step_ratio: float = 0.7,
     scroll_wait: float = 0.25,
+    checkpoint_path: str | None = None,
     progress_callback=None,
 ):
     """Sync wrapper that safely runs Playwright inside Streamlit on Windows."""
@@ -145,6 +223,7 @@ def run_extraction(
                 max_delay,
                 scroll_step_ratio,
                 scroll_wait,
+                checkpoint_path,
                 progress_callback,
             )
         )
